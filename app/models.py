@@ -20,6 +20,8 @@ class ChatRequest(BaseModel):
     messages: List[ChatMessage]
     model: Optional[str] = None
     conversation_id: Optional[str] = None
+    use_rag: bool = False
+    document_ids: Optional[List[str]] = None
     max_tokens: int = Field(default=MAX_TOKENS, ge=1, le=MAX_ALLOWED_TOKENS)
     temperature: float = Field(
         default=TEMPERATURE,
@@ -131,6 +133,27 @@ class ConversationSummary(BaseModel):
 
 class ConversationDetail(ConversationSummary):
     messages: List[MessageOut] = []
+
+
+# ---- Documents & search -------------------------------------------------
+
+class DocumentOut(BaseModel):
+    id: str
+    filename: str
+    mime_type: Optional[str] = None
+    byte_size: Optional[int] = None
+    status: str
+    page_count: Optional[int] = None
+    chunk_count: Optional[int] = None
+    created_at: str
+    warnings: List[str] = []
+
+
+class SearchRequest(BaseModel):
+    query: str
+    sources: List[str] = ["documents"]
+    top_k: int = Field(default=5, ge=1, le=50)
+    document_ids: Optional[List[str]] = None
 
 
 JsonDict = dict[str, Any]

@@ -2,7 +2,14 @@ import asyncio
 import json
 import time
 
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import (
+    APIRouter,
+    File,
+    HTTPException,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.responses import HTMLResponse
 
 from app.config import (
@@ -15,6 +22,9 @@ from app.config import (
     TEMPERATURE,
 )
 from app import db
+from app import documents as docs
+from app import rag
+from app import search
 from app import telemetry
 from app import model_manager
 from app.model_manager import (
@@ -44,12 +54,14 @@ from app.models import (
     ConversationDetail,
     ConversationRename,
     ConversationSummary,
+    DocumentOut,
     ModelInfo,
     ModelListResponse,
     ModelSelectRequest,
     OpenAIChatCompletionRequest,
     OpenAIModel,
     OpenAIModelList,
+    SearchRequest,
 )
 
 
@@ -236,6 +248,69 @@ async def websocket_metrics(websocket: WebSocket):
 
 
 # --------------------------------------------------------------------------
+# Documents & search
+# --------------------------------------------------------------------------
+
+@router.post("/api/documents", response_model=DocumentOut)
+async def upload_document(file: UploadFile = File(...)):
+    filename = file.filename or "upload"
+    try:
+        docs.detect_kind(filename)
+    except docs.UnsupportedDocument as exc:
+        raise HTTPException(status_code=415, detail=str(exc))
+
+    data = await file.read()
+    record = db.add_document(
+        filename=filename,
+        mime_type=file.content_type,
+        byte_size=len(data),
+        status="processing",
+    )
+
+    text, page_count, warnings = docs.extract_text(filename, data)
+    if not text:
+        db.update_document_status(record["id"], "failed", page_count)
+        out = db.get_document(record["id"])
+        out["warnings"] = warnings or ["no extractable text"]
+        return out
+
+    chunks = docs.chunk_text(text)
+    db.add_chunks(record["id"], chunks)
+    db.update_document_status(record["id"], "ready", page_count)
+
+    out = db.get_document(record["id"])
+    out["warnings"] = warnings
+    return out
+
+
+@router.get("/api/documents", response_model=list[DocumentOut])
+def list_documents():
+    return db.list_documents()
+
+
+@router.get("/api/documents/{document_id}", response_model=DocumentOut)
+def get_document(document_id: str):
+    doc = db.get_document(document_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="document not found")
+    return doc
+
+
+@router.delete("/api/documents/{document_id}")
+def delete_document(document_id: str):
+    if not db.delete_document(document_id):
+        raise HTTPException(status_code=404, detail="document not found")
+    return {"deleted": document_id}
+
+
+@router.post("/api/search")
+def search_endpoint(req: SearchRequest):
+    return search.run_search(
+        req.query, sources=req.sources, top_k=req.top_k, document_ids=req.document_ids
+    )
+
+
+# --------------------------------------------------------------------------
 # Chat (existing endpoints, now model-aware)
 # --------------------------------------------------------------------------
 
@@ -261,11 +336,18 @@ def _resolution_http_error(exc: ModelResolutionError) -> HTTPException:
 async def chat(req: ChatRequest):
     start_time = time.time()
 
+    gen_messages = req.messages
+    citations: list = []
+    if req.use_rag:
+        gen_messages, citations = rag.augment_messages(
+            req.messages, document_ids=req.document_ids
+        )
+
     async with generation_semaphore:
         try:
             text = await asyncio.to_thread(
                 generate_text,
-                req.messages,
+                gen_messages,
                 req.max_tokens,
                 req.temperature,
                 req.model,
@@ -297,6 +379,7 @@ async def chat(req: ChatRequest):
         "model": active_model_id(),
         "conversation_id": req.conversation_id,
         "usage": usage,
+        "citations": citations,
     }
 
 

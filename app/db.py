@@ -97,12 +97,29 @@ def get_connection() -> sqlite3.Connection:
         return _conn
 
 
+# FTS5 keyword index over chunk text (created best-effort; guarded so a build
+# without FTS5 still works via the LIKE fallback).
+FTS5_SCHEMA = (
+    "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
+    "chunk_id UNINDEXED, document_id UNINDEXED, text)"
+)
+
+FTS5_ENABLED = False
+
+
 def init_db() -> None:
     """Create the data dir and all tables idempotently."""
+    global FTS5_ENABLED
     conn = get_connection()
     with _lock:
         conn.executescript(SCHEMA)
         conn.commit()
+        try:
+            conn.execute(FTS5_SCHEMA)
+            conn.commit()
+            FTS5_ENABLED = True
+        except sqlite3.OperationalError:
+            FTS5_ENABLED = False
 
 
 def reset_connection() -> None:
@@ -269,6 +286,170 @@ def get_setting(key: str, default=None):
     if row is None:
         return default
     return _loads(row["value"])
+
+
+# --------------------------------------------------------------------------
+# Documents & chunks
+# --------------------------------------------------------------------------
+
+def add_document(filename: str, mime_type: Optional[str], byte_size: int,
+                 status: str = "pending", page_count: Optional[int] = None) -> dict:
+    conn = get_connection()
+    did = _new_id()
+    ts = _now()
+    with _lock:
+        conn.execute(
+            "INSERT INTO documents"
+            " (id, filename, mime_type, byte_size, status, page_count, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (did, filename, mime_type, byte_size, status, page_count, ts),
+        )
+        conn.commit()
+    return {
+        "id": did, "filename": filename, "mime_type": mime_type,
+        "byte_size": byte_size, "status": status, "page_count": page_count,
+        "created_at": ts,
+    }
+
+
+def update_document_status(document_id: str, status: str,
+                           page_count: Optional[int] = None) -> None:
+    conn = get_connection()
+    with _lock:
+        if page_count is None:
+            conn.execute("UPDATE documents SET status = ? WHERE id = ?",
+                         (status, document_id))
+        else:
+            conn.execute("UPDATE documents SET status = ?, page_count = ? WHERE id = ?",
+                         (status, page_count, document_id))
+        conn.commit()
+
+
+def list_documents() -> list[dict]:
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT d.*, (SELECT COUNT(*) FROM document_chunks c WHERE c.document_id = d.id)"
+        " AS chunk_count FROM documents d ORDER BY created_at DESC"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_document(document_id: str) -> Optional[dict]:
+    conn = get_connection()
+    row = conn.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
+    if row is None:
+        return None
+    doc = dict(row)
+    doc["chunk_count"] = conn.execute(
+        "SELECT COUNT(*) AS n FROM document_chunks WHERE document_id = ?", (document_id,)
+    ).fetchone()["n"]
+    return doc
+
+
+def delete_document(document_id: str) -> bool:
+    conn = get_connection()
+    with _lock:
+        cur = conn.execute("DELETE FROM documents WHERE id = ?", (document_id,))
+        if FTS5_ENABLED:
+            conn.execute("DELETE FROM chunks_fts WHERE document_id = ?", (document_id,))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def add_chunks(document_id: str, chunks: list[str],
+               token_counts: Optional[list[int]] = None) -> list[str]:
+    """Insert chunk rows (+ FTS index) for a document. Returns chunk ids."""
+    conn = get_connection()
+    ids: list[str] = []
+    with _lock:
+        for ordinal, text in enumerate(chunks):
+            cid = _new_id()
+            ids.append(cid)
+            tc = token_counts[ordinal] if token_counts else None
+            conn.execute(
+                "INSERT INTO document_chunks (id, document_id, ordinal, text, token_count)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (cid, document_id, ordinal, text, tc),
+            )
+            if FTS5_ENABLED:
+                conn.execute(
+                    "INSERT INTO chunks_fts (chunk_id, document_id, text) VALUES (?, ?, ?)",
+                    (cid, document_id, text),
+                )
+        conn.commit()
+    return ids
+
+
+def _fts_query(query: str) -> str:
+    """Build a safe FTS5 MATCH expression from arbitrary text (quoted OR-terms)."""
+    import re
+
+    terms = re.findall(r"\w+", query)
+    if not terms:
+        return '""'
+    return " OR ".join(f'"{t}"' for t in terms)
+
+
+def search_chunks_keyword(query: str, top_k: int = 5,
+                          document_ids: Optional[list[str]] = None) -> list[dict]:
+    """Keyword search over chunks. Uses FTS5/BM25 when available, else LIKE."""
+    conn = get_connection()
+    results: list[dict] = []
+    if FTS5_ENABLED:
+        sql = (
+            "SELECT f.chunk_id, f.document_id, c.ordinal, c.text,"
+            " bm25(chunks_fts) AS score, d.filename"
+            " FROM chunks_fts f"
+            " JOIN document_chunks c ON c.id = f.chunk_id"
+            " JOIN documents d ON d.id = f.document_id"
+            " WHERE chunks_fts MATCH ?"
+        )
+        params: list = [_fts_query(query)]
+        if document_ids:
+            placeholders = ",".join("?" * len(document_ids))
+            sql += f" AND f.document_id IN ({placeholders})"
+            params.extend(document_ids)
+        sql += " ORDER BY score LIMIT ?"
+        params.append(top_k)
+        try:
+            rows = conn.execute(sql, params).fetchall()
+            for r in rows:
+                d = dict(r)
+                d["score"] = -float(d["score"])  # bm25: lower is better -> invert
+                results.append(d)
+            return results
+        except sqlite3.OperationalError:
+            pass  # fall through to LIKE
+
+    # LIKE fallback
+    like = f"%{query}%"
+    sql = (
+        "SELECT c.id AS chunk_id, c.document_id, c.ordinal, c.text, d.filename"
+        " FROM document_chunks c JOIN documents d ON d.id = c.document_id"
+        " WHERE c.text LIKE ?"
+    )
+    params = [like]
+    if document_ids:
+        placeholders = ",".join("?" * len(document_ids))
+        sql += f" AND c.document_id IN ({placeholders})"
+        params.extend(document_ids)
+    sql += " LIMIT ?"
+    params.append(top_k)
+    rows = conn.execute(sql, params).fetchall()
+    for r in rows:
+        d = dict(r)
+        d["score"] = 1.0
+        results.append(d)
+    return results
+
+
+def all_chunks() -> list[dict]:
+    conn = get_connection()
+    rows = conn.execute(
+        "SELECT c.id AS chunk_id, c.document_id, c.ordinal, c.text, d.filename"
+        " FROM document_chunks c JOIN documents d ON d.id = c.document_id"
+    ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def add_metrics_sample(snapshot: dict) -> None:
