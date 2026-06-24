@@ -10,7 +10,6 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import HTMLResponse
 
 from app.config import (
     MAX_ALLOWED_TOKENS,
@@ -535,29 +534,6 @@ async def websocket_chat(websocket: WebSocket):
         await websocket.send_json({"type": "error", "message": str(e)})
 
 
-# --------------------------------------------------------------------------
-# Placeholder UI (replaced by the React app build in react-chat-frontend)
-# --------------------------------------------------------------------------
-
-HTML = """
-<!DOCTYPE html>
-<html>
-<head><title>Local MLX Chat</title></head>
-<body style="font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto;">
-  <h1>Local MLX LLM API</h1>
-  <p>Backend is running. The React UI lives in <code>ui/</code> (see the
-     <code>react-chat-frontend</code> change). Try:</p>
-  <ul>
-    <li><code>GET /health</code></li>
-    <li><code>GET /api/models</code></li>
-    <li><code>GET /v1/models</code></li>
-    <li><code>POST /v1/chat/completions</code></li>
-  </ul>
-</body>
-</html>
-"""
-
-
-@router.get("/")
-def ui():
-    return HTMLResponse(HTML)
+# The root UI / SPA is served by app/main.py:
+#  - serves ui/dist (the built React app) when present,
+#  - otherwise a small placeholder pointing at the API.
