@@ -37,33 +37,37 @@ def sample_cpu_ram() -> dict:
         return {"cpu_pct": None, "ram": {"used": None, "total": None, "pct": None}}
 
 
-def _metal_call(name: str, metal) -> Optional[int]:
-    try:
-        fn = getattr(metal, name, None)
-        if fn is None:
-            return None
-        return int(fn())
-    except Exception:
-        return None
+def _mx_call(name: str, mx) -> Optional[int]:
+    """Call mx.<name>() (current API) or mx.metal.<name>() (older API)."""
+    for owner in (mx, getattr(mx, "metal", None)):
+        fn = getattr(owner, name, None) if owner is not None else None
+        if fn is not None:
+            try:
+                return int(fn())
+            except Exception:
+                return None
+    return None
 
 
 def sample_gpu() -> dict:
-    """MLX Metal memory counters (bytes). Returns null/0 fields on failure.
+    """MLX unified-memory counters (bytes). Returns null/0 fields on failure.
 
-    NOTE: Apple Silicon has no per-process GPU utilization; this is memory only.
+    Prefers the current top-level `mx.get_*_memory` API and falls back to the
+    deprecated `mx.metal.*` namespace. NOTE: Apple Silicon exposes no
+    per-process GPU utilization, so this is memory only — never a GPU%.
     """
     gpu = {"active_mem": None, "peak_mem": None, "cache_mem": None, "total_mem": None}
     try:
         import mlx.core as mx
 
-        metal = getattr(mx, "metal", None)
-        if metal is None:
-            return gpu
-        gpu["active_mem"] = _metal_call("get_active_memory", metal)
-        gpu["peak_mem"] = _metal_call("get_peak_memory", metal)
-        gpu["cache_mem"] = _metal_call("get_cache_memory", metal)
+        gpu["active_mem"] = _mx_call("get_active_memory", mx)
+        gpu["peak_mem"] = _mx_call("get_peak_memory", mx)
+        gpu["cache_mem"] = _mx_call("get_cache_memory", mx)
         try:
-            info = metal.device_info() if hasattr(metal, "device_info") else {}
+            device_info = getattr(mx, "device_info", None) or getattr(
+                getattr(mx, "metal", None), "device_info", None
+            )
+            info = device_info() if device_info else {}
             gpu["total_mem"] = int(
                 info.get("max_recommended_working_set_size")
                 or info.get("memory_size")
