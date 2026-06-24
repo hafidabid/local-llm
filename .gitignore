@@ -1,0 +1,33 @@
+# ---- OS / editor ----
+.DS_Store
+.idea/
+*.swp
+
+# ---- Python ----
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---- App data / runtime ----
+logs/
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# ---- Model weights (downloaded on startup, never commit) ----
+models/*/
+
+# ---- Frontend ----
+ui/node_modules/
+ui/dist/
+node_modules/
+
+# ---- Beads / Dolt ----
+.dolt/
+.beads-credential-key
+.beads/proxieddb/
