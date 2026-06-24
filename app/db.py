@@ -271,6 +271,29 @@ def get_setting(key: str, default=None):
     return _loads(row["value"])
 
 
+def add_metrics_sample(snapshot: dict) -> None:
+    """Persist a metrics snapshot (best-effort; called by telemetry)."""
+    conn = get_connection()
+    gpu = snapshot.get("gpu") or {}
+    ram = snapshot.get("ram") or {}
+    with _lock:
+        conn.execute(
+            "INSERT INTO metrics_samples"
+            " (id, ts, cpu_pct, ram_used, ram_total, gpu_active_mem, gpu_peak_mem)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                _new_id(),
+                _now(),
+                snapshot.get("cpu_pct"),
+                ram.get("used"),
+                ram.get("total"),
+                gpu.get("active_mem"),
+                gpu.get("peak_mem"),
+            ),
+        )
+        conn.commit()
+
+
 def set_settings(mapping: dict) -> dict:
     conn = get_connection()
     with _lock:

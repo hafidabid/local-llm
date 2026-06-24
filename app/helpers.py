@@ -147,6 +147,7 @@ def openai_chat_completion_response(
     created: int,
     text: str,
     model_id: str,
+    usage: Optional[JsonDict] = None,
 ) -> JsonDict:
     return {
         "id": completion_id,
@@ -163,7 +164,7 @@ def openai_chat_completion_response(
                 "finish_reason": "stop",
             }
         ],
-        "usage": {
+        "usage": usage or {
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "total_tokens": 0,
@@ -225,6 +226,10 @@ async def _openai_chat_completion_stream_unlocked(
     token_queue: asyncio.Queue[str | None] = asyncio.Queue()
     loop = asyncio.get_running_loop()
 
+    completion_pieces = 0
+    completion_text_parts: List[str] = []
+    gen_start = time.time()
+
     def produce_tokens() -> None:
         try:
             for token in stream_text(messages, max_tokens, temperature, model_ref):
@@ -240,6 +245,8 @@ async def _openai_chat_completion_stream_unlocked(
             if token is None:
                 break
 
+            completion_pieces += 1
+            completion_text_parts.append(token)
             yield sse_data(
                 openai_stream_chunk(
                     completion_id=completion_id,
@@ -251,16 +258,36 @@ async def _openai_chat_completion_stream_unlocked(
     finally:
         await producer
 
-    yield sse_data(
-        openai_stream_chunk(
-            completion_id=completion_id,
-            created=created,
-            model_id=model_id,
-            delta={},
-            finish_reason="stop",
-        )
+    gen_seconds = time.time() - gen_start
+    final_chunk = openai_stream_chunk(
+        completion_id=completion_id,
+        created=created,
+        model_id=model_id,
+        delta={},
+        finish_reason="stop",
     )
+    final_chunk["usage"] = _stream_usage(
+        messages, "".join(completion_text_parts), completion_pieces, gen_seconds
+    )
+    yield sse_data(final_chunk)
     yield sse_data("[DONE]")
+
+
+def _stream_usage(messages, completion_text, completion_pieces, gen_seconds) -> JsonDict:
+    """Best-effort usage for a streamed completion (counts stream steps)."""
+    from app import telemetry
+
+    tok = telemetry.active_tokenizer()
+    prompt_text = "\n".join(m.content for m in messages)
+    prompt_tokens = telemetry.count_tokens(prompt_text, tok)
+    # completion token count: prefer re-tokenization, fall back to stream steps
+    completion_tokens = telemetry.count_tokens(completion_text, tok) or completion_pieces
+    return telemetry.build_usage(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        generation_seconds=gen_seconds,
+        latency_seconds=gen_seconds,
+    )
 
 
 async def openai_chat_completion_stream(

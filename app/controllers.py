@@ -15,6 +15,7 @@ from app.config import (
     TEMPERATURE,
 )
 from app import db
+from app import telemetry
 from app import model_manager
 from app.model_manager import (
     DownloadError,
@@ -209,6 +210,32 @@ def put_settings(values: dict):
 
 
 # --------------------------------------------------------------------------
+# System & inference telemetry
+# --------------------------------------------------------------------------
+
+@router.get("/api/system/metrics")
+def system_metrics():
+    # collect_metrics() never raises; always 200 with whatever it could sample.
+    return telemetry.collect_metrics()
+
+
+@router.websocket("/ws/metrics")
+async def websocket_metrics(websocket: WebSocket):
+    await websocket.accept()
+    logger.info("Metrics WebSocket client connected")
+    try:
+        while True:
+            snapshot = telemetry.collect_metrics()
+            telemetry.maybe_persist_sample(snapshot)
+            await websocket.send_json(snapshot)
+            await asyncio.sleep(1.0)
+    except WebSocketDisconnect:
+        logger.info("Metrics WebSocket client disconnected")
+    except Exception:
+        logger.exception("Metrics WebSocket error")
+
+
+# --------------------------------------------------------------------------
 # Chat (existing endpoints, now model-aware)
 # --------------------------------------------------------------------------
 
@@ -248,6 +275,13 @@ async def chat(req: ChatRequest):
 
     latency = time.time() - start_time
 
+    usage = telemetry.usage_for_text(
+        prompt_text="\n".join(m.content for m in req.messages),
+        completion_text=text,
+        generation_seconds=latency,
+        latency_seconds=latency,
+    )
+
     _persist_exchange(req.conversation_id, req.messages, text)
 
     logger.info(
@@ -262,6 +296,7 @@ async def chat(req: ChatRequest):
         "latency_seconds": latency,
         "model": active_model_id(),
         "conversation_id": req.conversation_id,
+        "usage": usage,
     }
 
 
@@ -297,6 +332,13 @@ async def openai_chat_completions(req: OpenAIChatCompletionRequest):
     latency = time.time() - start_time
     created = int(time.time())
 
+    usage = telemetry.usage_for_text(
+        prompt_text="\n".join(m.content for m in req.messages),
+        completion_text=text,
+        generation_seconds=latency,
+        latency_seconds=latency,
+    )
+
     _persist_exchange(req.conversation_id, req.messages, text)
 
     logger.info(
@@ -312,6 +354,7 @@ async def openai_chat_completions(req: OpenAIChatCompletionRequest):
         created=created,
         text=text,
         model_id=model_ref or active_model_id() or "local-mlx",
+        usage=usage,
     )
 
 
@@ -370,20 +413,29 @@ async def websocket_chat(websocket: WebSocket):
             })
 
             start_time = time.time()
+            completion_parts: list[str] = []
 
             try:
                 async with generation_semaphore:
                     for token in stream_text(messages, max_tokens, temperature, model_ref):
+                        completion_parts.append(token)
                         await websocket.send_json({"type": "token", "text": token})
             except ModelResolutionError as exc:
                 await websocket.send_json({"type": "error", "message": exc.message})
                 continue
 
             latency = time.time() - start_time
+            usage = telemetry.usage_for_text(
+                prompt_text="\n".join(m.content for m in messages),
+                completion_text="".join(completion_parts),
+                generation_seconds=latency,
+                latency_seconds=latency,
+            )
 
             await websocket.send_json({
                 "type": "done",
                 "latency_seconds": latency,
+                "usage": usage,
             })
 
             logger.info(
