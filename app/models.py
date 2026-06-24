@@ -1,4 +1,4 @@
-from typing import Any, List, Literal
+from typing import Any, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -7,7 +7,6 @@ from app.config import (
     MAX_TEMPERATURE,
     MAX_TOKENS,
     MIN_TEMPERATURE,
-    MODEL_ID,
     TEMPERATURE,
 )
 
@@ -19,6 +18,7 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     messages: List[ChatMessage]
+    model: Optional[str] = None
     max_tokens: int = Field(default=MAX_TOKENS, ge=1, le=MAX_ALLOWED_TOKENS)
     temperature: float = Field(
         default=TEMPERATURE,
@@ -28,7 +28,7 @@ class ChatRequest(BaseModel):
 
 
 class OpenAIChatCompletionRequest(BaseModel):
-    model: str = MODEL_ID
+    model: Optional[str] = None
     messages: List[ChatMessage]
     max_tokens: int = Field(default=MAX_TOKENS, ge=1, le=MAX_ALLOWED_TOKENS)
     max_completion_tokens: int | None = Field(
@@ -57,11 +57,45 @@ class OpenAIModel(BaseModel):
     object: Literal["model"] = "model"
     created: int = 0
     owned_by: str = "local"
+    # Extended (non-OpenAI) fields; OpenAI clients ignore unknown fields.
+    status: Optional[str] = None
+    repo_id: Optional[str] = None
+    params: Optional[str] = None
+    quant: Optional[str] = None
+    size_bytes: Optional[int] = None
+    context_length: Optional[int] = None
+    is_active: bool = False
 
 
 class OpenAIModelList(BaseModel):
     object: Literal["list"] = "list"
     data: List[OpenAIModel]
+
+
+class ModelInfo(BaseModel):
+    """App-native registry view of a single model."""
+
+    id: str
+    repo_id: str
+    slug: str
+    role: str
+    params: Optional[str] = None
+    quant: Optional[str] = None
+    context_length: Optional[int] = None
+    default: bool = False
+    status: str
+    is_active: bool = False
+    size_bytes: Optional[int] = None
+
+
+class ModelListResponse(BaseModel):
+    models: List[ModelInfo]
+    active_model_id: Optional[str] = None
+    online: bool
+
+
+class ModelSelectRequest(BaseModel):
+    model_id: str
 
 
 JsonDict = dict[str, Any]

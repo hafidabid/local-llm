@@ -2,21 +2,31 @@ import asyncio
 import json
 import time
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 
 from app.config import (
     MAX_ALLOWED_TOKENS,
     MAX_CONCURRENT_GENERATIONS,
-    MAX_TEMPERATURE,
     MAX_TOKENS,
     MIN_TEMPERATURE,
-    MODEL_DIR,
-    MODEL_ID,
-    MODEL_REPO_ID,
+    MAX_TEMPERATURE,
+    MODELS,
     TEMPERATURE,
 )
+from app import model_manager
+from app.model_manager import (
+    DownloadError,
+    compute_status,
+    directory_size_bytes,
+    download_model,
+    get_manager,
+    get_model,
+    is_online,
+)
 from app.helpers import (
+    ModelResolutionError,
+    active_model_id,
     generate_text,
     is_model_loaded,
     logger,
@@ -28,6 +38,9 @@ from app.helpers import (
 from app.models import (
     ChatMessage,
     ChatRequest,
+    ModelInfo,
+    ModelListResponse,
+    ModelSelectRequest,
     OpenAIChatCompletionRequest,
     OpenAIModel,
     OpenAIModelList,
@@ -39,31 +52,132 @@ router = APIRouter()
 generation_semaphore = asyncio.Semaphore(MAX_CONCURRENT_GENERATIONS)
 
 
+# --------------------------------------------------------------------------
+# Health
+# --------------------------------------------------------------------------
+
 @router.get("/health")
 def health():
     return {
         "status": "ok",
-        "model_repo_id": MODEL_REPO_ID,
-        "model_dir": str(MODEL_DIR),
+        "active_model_id": active_model_id(),
+        "loaded_models": get_manager().loaded_ids(),
         "model_loaded": is_model_loaded(),
     }
 
 
+# --------------------------------------------------------------------------
+# Model registry API
+# --------------------------------------------------------------------------
+
+def _model_info(entry: dict, online: bool) -> ModelInfo:
+    status = compute_status(entry, online=online)
+    return ModelInfo(
+        id=entry["id"],
+        repo_id=entry["repo_id"],
+        slug=entry["slug"],
+        role=entry["role"],
+        params=entry.get("params"),
+        quant=entry.get("quant"),
+        context_length=entry.get("context_length"),
+        default=bool(entry.get("default")),
+        status=status,
+        is_active=(entry["id"] == active_model_id()),
+        size_bytes=directory_size_bytes(entry),
+    )
+
+
+@router.get("/api/models", response_model=ModelListResponse)
+def list_models():
+    online = is_online()
+    return ModelListResponse(
+        models=[_model_info(entry, online) for entry in MODELS],
+        active_model_id=active_model_id(),
+        online=online,
+    )
+
+
+@router.post("/api/models/select", response_model=ModelInfo)
+def select_model(req: ModelSelectRequest):
+    entry = get_model(req.model_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"unknown model: {req.model_id}")
+
+    if entry["role"] != "chat":
+        raise HTTPException(
+            status_code=409,
+            detail=f"model {entry['id']} has role {entry['role']!r} and cannot be the active chat model",
+        )
+
+    online = is_online()
+    if not model_manager.is_downloaded(entry) and not get_manager().is_loaded(entry["id"]):
+        if not online:
+            raise HTTPException(
+                status_code=409,
+                detail=f"model {entry['id']} is not downloaded and host is offline",
+            )
+        raise HTTPException(
+            status_code=409,
+            detail=f"model {entry['id']} is not downloaded; download it first",
+        )
+
+    try:
+        get_manager().set_active(entry)
+    except Exception as exc:
+        logger.exception("Failed to activate model %s", entry["id"])
+        raise HTTPException(status_code=500, detail=f"failed to load model: {exc}")
+
+    return _model_info(entry, online)
+
+
+@router.post("/api/models/{model_id}/download", response_model=ModelInfo)
+def download_model_endpoint(model_id: str):
+    entry = get_model(model_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"unknown model: {model_id}")
+
+    if model_manager.is_downloaded(entry):
+        return _model_info(entry, is_online())
+
+    if not is_online():
+        raise HTTPException(
+            status_code=409,
+            detail=f"cannot download {entry['id']}: host is offline",
+        )
+
+    try:
+        download_model(entry)
+    except DownloadError as exc:
+        logger.warning("Download failed for %s: %s", entry["id"], exc)
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    return _model_info(entry, is_online())
+
+
+# --------------------------------------------------------------------------
+# Chat (existing endpoints, now model-aware)
+# --------------------------------------------------------------------------
+
+def _resolution_http_error(exc: ModelResolutionError) -> HTTPException:
+    status = 404 if exc.kind == "not_found" else 409
+    return HTTPException(status_code=status, detail=exc.message)
+
+
 @router.post("/api/chat")
 async def chat(req: ChatRequest):
-    """
-    Existing non-streaming endpoint.
-    Good for simple local API calls.
-    """
     start_time = time.time()
 
     async with generation_semaphore:
-        text = await asyncio.to_thread(
-            generate_text,
-            req.messages,
-            req.max_tokens,
-            req.temperature,
-        )
+        try:
+            text = await asyncio.to_thread(
+                generate_text,
+                req.messages,
+                req.max_tokens,
+                req.temperature,
+                req.model,
+            )
+        except ModelResolutionError as exc:
+            raise _resolution_http_error(exc)
 
     latency = time.time() - start_time
 
@@ -77,17 +191,13 @@ async def chat(req: ChatRequest):
     return {
         "text": text,
         "latency_seconds": latency,
-        "model": MODEL_REPO_ID,
+        "model": active_model_id(),
     }
 
 
 @router.post("/v1/chat/completions")
 async def openai_chat_completions(req: OpenAIChatCompletionRequest):
-    """
-    OpenAI-compatible chat completions endpoint.
-    Supports JSON responses and SSE streaming when stream=true.
-    """
-    model_id = req.model or MODEL_ID
+    model_ref = req.model
     max_tokens = req.max_completion_tokens or req.max_tokens
 
     if req.stream:
@@ -95,19 +205,24 @@ async def openai_chat_completions(req: OpenAIChatCompletionRequest):
             messages=req.messages,
             max_tokens=max_tokens,
             temperature=req.temperature,
-            model_id=model_id,
+            model_id=model_ref or active_model_id() or "local-mlx",
+            model_ref=model_ref,
             semaphore=generation_semaphore,
         )
 
     start_time = time.time()
 
     async with generation_semaphore:
-        text = await asyncio.to_thread(
-            generate_text,
-            req.messages,
-            max_tokens,
-            req.temperature,
-        )
+        try:
+            text = await asyncio.to_thread(
+                generate_text,
+                req.messages,
+                max_tokens,
+                req.temperature,
+                model_ref,
+            )
+        except ModelResolutionError as exc:
+            raise _resolution_http_error(exc)
 
     latency = time.time() - start_time
     created = int(time.time())
@@ -117,38 +232,41 @@ async def openai_chat_completions(req: OpenAIChatCompletionRequest):
         latency,
         len(text),
         req.temperature,
-        model_id,
+        model_ref,
     )
 
     return openai_chat_completion_response(
         completion_id=new_chat_completion_id(),
         created=created,
         text=text,
-        model_id=model_id,
+        model_id=model_ref or active_model_id() or "local-mlx",
     )
 
 
 @router.get("/v1/models", response_model=OpenAIModelList)
 def openai_models():
-    return OpenAIModelList(
-        data=[
+    online = is_online()
+    data = []
+    for entry in MODELS:
+        info = _model_info(entry, online)
+        data.append(
             OpenAIModel(
-                id=MODEL_ID,
+                id=entry["id"],
                 owned_by="local",
-            ),
-            OpenAIModel(
-                id=MODEL_REPO_ID,
-                owned_by="mlx-community",
-            ),
-        ]
-    )
+                status=info.status,
+                repo_id=info.repo_id,
+                params=info.params,
+                quant=info.quant,
+                size_bytes=info.size_bytes,
+                context_length=info.context_length,
+                is_active=info.is_active,
+            )
+        )
+    return OpenAIModelList(data=data)
 
 
 @router.websocket("/ws/chat")
 async def websocket_chat(websocket: WebSocket):
-    """
-    Existing WebSocket endpoint for local token streaming.
-    """
     await websocket.accept()
     logger.info("WebSocket client connected")
 
@@ -157,10 +275,8 @@ async def websocket_chat(websocket: WebSocket):
             raw = await websocket.receive_text()
             payload = json.loads(raw)
 
-            messages = [
-                ChatMessage(**msg)
-                for msg in payload.get("messages", [])
-            ]
+            messages = [ChatMessage(**msg) for msg in payload.get("messages", [])]
+            model_ref = payload.get("model")
 
             max_tokens = int(payload.get("max_tokens", MAX_TOKENS))
             temperature = float(payload.get("temperature", TEMPERATURE))
@@ -177,18 +293,19 @@ async def websocket_chat(websocket: WebSocket):
 
             await websocket.send_json({
                 "type": "start",
-                "model": MODEL_REPO_ID,
+                "model": model_ref or active_model_id(),
                 "temperature": temperature,
             })
 
             start_time = time.time()
 
-            async with generation_semaphore:
-                for token in stream_text(messages, max_tokens, temperature):
-                    await websocket.send_json({
-                        "type": "token",
-                        "text": token,
-                    })
+            try:
+                async with generation_semaphore:
+                    for token in stream_text(messages, max_tokens, temperature, model_ref):
+                        await websocket.send_json({"type": "token", "text": token})
+            except ModelResolutionError as exc:
+                await websocket.send_json({"type": "error", "message": exc.message})
+                continue
 
             latency = time.time() - start_time
 
@@ -208,136 +325,27 @@ async def websocket_chat(websocket: WebSocket):
 
     except Exception as e:
         logger.exception("WebSocket error")
-        await websocket.send_json({
-            "type": "error",
-            "message": str(e),
-        })
+        await websocket.send_json({"type": "error", "message": str(e)})
 
+
+# --------------------------------------------------------------------------
+# Placeholder UI (replaced by the React app build in react-chat-frontend)
+# --------------------------------------------------------------------------
 
 HTML = """
 <!DOCTYPE html>
 <html>
-<head>
-  <title>Local MLX Chat</title>
-  <style>
-    body {
-      font-family: system-ui, sans-serif;
-      max-width: 900px;
-      margin: 40px auto;
-      padding: 0 20px;
-    }
-
-    #chat {
-      border: 1px solid #ddd;
-      padding: 16px;
-      min-height: 300px;
-      white-space: pre-wrap;
-      border-radius: 8px;
-    }
-
-    textarea {
-      width: 100%;
-      height: 100px;
-      margin-top: 16px;
-    }
-
-    .controls {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      margin-top: 12px;
-    }
-
-    .controls label {
-      font-size: 14px;
-    }
-
-    input[type="range"] {
-      width: 220px;
-    }
-
-    button {
-      margin-top: 8px;
-      padding: 8px 16px;
-    }
-  </style>
-</head>
-<body>
-  <h1>Local MLX Chat</h1>
-
-  <div id="chat"></div>
-
-  <textarea id="prompt" placeholder="Ask something..."></textarea>
-  <div class="controls">
-    <label for="temperature">Temperature</label>
-    <input
-      id="temperature"
-      type="range"
-      min="0"
-      max="2"
-      step="0.1"
-      value="0.2"
-    />
-    <span id="temperatureValue">0.2</span>
-  </div>
-  <br />
-  <button onclick="sendMessage()">Send</button>
-
-  <script>
-    const chat = document.getElementById("chat");
-    const promptBox = document.getElementById("prompt");
-    const temperatureInput = document.getElementById("temperature");
-    const temperatureValue = document.getElementById("temperatureValue");
-
-    const wsProtocol = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${wsProtocol}//${location.host}/ws/chat`);
-
-    let assistantBuffer = "";
-
-    temperatureInput.addEventListener("input", function() {
-      temperatureValue.textContent = Number(temperatureInput.value).toFixed(1);
-    });
-
-    ws.onmessage = function(event) {
-      const data = JSON.parse(event.data);
-
-      if (data.type === "start") {
-        assistantBuffer = "";
-        chat.textContent += "\\nAssistant: ";
-      }
-
-      if (data.type === "token") {
-        assistantBuffer += data.text;
-        chat.textContent += data.text;
-      }
-
-      if (data.type === "done") {
-        chat.textContent += "\\n\\n[done in " + data.latency_seconds.toFixed(2) + "s]\\n";
-      }
-
-      if (data.type === "error") {
-        chat.textContent += "\\n[error] " + data.message + "\\n";
-      }
-    };
-
-    function sendMessage() {
-      const text = promptBox.value.trim();
-
-      if (!text) return;
-
-      chat.textContent += "\\nYou: " + text + "\\n";
-
-      ws.send(JSON.stringify({
-        messages: [
-          { role: "user", content: text }
-        ],
-        max_tokens: 512,
-        temperature: Number(temperatureInput.value)
-      }));
-
-      promptBox.value = "";
-    }
-  </script>
+<head><title>Local MLX Chat</title></head>
+<body style="font-family: system-ui, sans-serif; max-width: 720px; margin: 40px auto;">
+  <h1>Local MLX LLM API</h1>
+  <p>Backend is running. The React UI lives in <code>ui/</code> (see the
+     <code>react-chat-frontend</code> change). Try:</p>
+  <ul>
+    <li><code>GET /health</code></li>
+    <li><code>GET /api/models</code></li>
+    <li><code>GET /v1/models</code></li>
+    <li><code>POST /v1/chat/completions</code></li>
+  </ul>
 </body>
 </html>
 """

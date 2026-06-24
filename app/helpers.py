@@ -1,15 +1,16 @@
-import asyncio
 import json
 import logging
 import time
 import uuid
-from typing import AsyncIterator, Iterable, List
+from typing import AsyncIterator, Iterable, List, Optional
+import asyncio
 
 from fastapi.responses import StreamingResponse
-from huggingface_hub import snapshot_download
 
-from app.config import LOG_DIR, MODEL_DIR, MODEL_ID, MODEL_REPO_ID, TEMPERATURE
+from app.config import LOG_DIR, TEMPERATURE
 from app.models import ChatMessage, JsonDict
+from app import model_manager
+from app.model_manager import get_manager, get_model, default_chat_model, is_downloaded, is_online
 
 
 LOG_DIR.mkdir(exist_ok=True)
@@ -22,104 +23,86 @@ logging.basicConfig(
 
 logger = logging.getLogger("Local MLX LLM API")
 
-model = None
-tokenizer = None
 
+class ModelResolutionError(Exception):
+    """Raised when a requested model cannot be used for chat.
 
-def model_exists() -> bool:
+    `kind` maps to an HTTP status: 'not_found' -> 404, 'conflict' -> 409.
     """
-    Basic check: model folder exists and has required config files.
-    This can be made stricter with weight-file checks later.
-    """
-    if not MODEL_DIR.exists():
-        return False
 
-    expected_files = [
-        "config.json",
-        "tokenizer.json",
-    ]
-
-    return all((MODEL_DIR / file).exists() for file in expected_files)
-
-
-def ensure_model_downloaded() -> None:
-    """
-    If model is missing, download it from Hugging Face.
-    If model exists, reuse local files.
-    """
-    MODEL_DIR.parent.mkdir(parents=True, exist_ok=True)
-
-    if model_exists():
-        logger.info("Model already exists at %s", MODEL_DIR)
-        return
-
-    logger.info("Model missing. Downloading %s to %s", MODEL_REPO_ID, MODEL_DIR)
-
-    snapshot_download(
-        repo_id=MODEL_REPO_ID,
-        local_dir=str(MODEL_DIR),
-        local_dir_use_symlinks=False,
-    )
-
-    logger.info("Model downloaded successfully.")
-
-
-def load_model_once() -> None:
-    """
-    Load MLX model into memory.
-    This should happen once on startup.
-    """
-    global model, tokenizer
-
-    if model is not None and tokenizer is not None:
-        return
-
-    logger.info("Loading model from %s", MODEL_DIR)
-
-    from mlx_lm import load
-
-    model, tokenizer = load(str(MODEL_DIR))
-
-    logger.info("Model loaded successfully.")
+    def __init__(self, message: str, kind: str = "conflict"):
+        super().__init__(message)
+        self.message = message
+        self.kind = kind
 
 
 def is_model_loaded() -> bool:
-    return model is not None and tokenizer is not None
+    return get_manager().get_active() is not None
 
 
-def build_prompt(messages: List[ChatMessage]):
+def active_model_id() -> Optional[str]:
+    return get_manager().active_id
+
+
+def resolve_chat_model(model_ref: Optional[str]) -> dict:
+    """Resolve a chat request's `model` field to a registry entry.
+
+    Defaults to the active model (or the registry default) when omitted.
+    Raises ModelResolutionError for unknown / embedding-role / unreachable models.
     """
-    Convert chat messages into the model's chat prompt format.
-    The tokenizer knows the correct chat format for the model.
-    """
-    if tokenizer is None:
-        raise RuntimeError("Model tokenizer is not loaded")
+    manager = get_manager()
 
-    raw_messages = [
-        {"role": msg.role, "content": msg.content}
-        for msg in messages
-    ]
+    if model_ref:
+        entry = get_model(model_ref)
+        if entry is None:
+            raise ModelResolutionError(f"unknown model: {model_ref}", kind="not_found")
+    else:
+        active = manager.active_id
+        entry = get_model(active) if active else default_chat_model()
 
-    return tokenizer.apply_chat_template(
-        raw_messages,
-        add_generation_prompt=True,
-    )
+    if entry["role"] != "chat":
+        raise ModelResolutionError(
+            f"model {entry['id']} has role {entry['role']!r} and cannot be used for chat",
+            kind="conflict",
+        )
+
+    if not is_downloaded(entry) and not manager.is_loaded(entry["id"]):
+        raise ModelResolutionError(
+            f"model {entry['id']} is not downloaded", kind="conflict"
+        )
+
+    return entry
+
+
+def _ensure_loaded(entry: dict) -> tuple:
+    """Load the requested model and make it active; return (model, tokenizer)."""
+    return get_manager().set_active(entry)
+
+
+def build_prompt(tokenizer, messages: List[ChatMessage]):
+    """Convert chat messages into the model's chat prompt format."""
+    raw_messages = [{"role": msg.role, "content": msg.content} for msg in messages]
+    return tokenizer.apply_chat_template(raw_messages, add_generation_prompt=True)
 
 
 def build_sampler(temperature: float = TEMPERATURE):
-    """
-    MLX uses a sampler callable for temperature control.
-    Temperature 0.0 makes generation deterministic.
-    """
+    """MLX uses a sampler callable for temperature control."""
     from mlx_lm.sample_utils import make_sampler
 
     return make_sampler(temp=temperature)
 
 
-def generate_text(messages: List[ChatMessage], max_tokens: int, temperature: float) -> str:
+def generate_text(
+    messages: List[ChatMessage],
+    max_tokens: int,
+    temperature: float,
+    model_ref: Optional[str] = None,
+) -> str:
     from mlx_lm import generate
 
-    prompt = build_prompt(messages)
+    entry = resolve_chat_model(model_ref)
+    model, tokenizer = _ensure_loaded(entry)
+    prompt = build_prompt(tokenizer, messages)
 
     return generate(
         model,
@@ -135,10 +118,13 @@ def stream_text(
     messages: List[ChatMessage],
     max_tokens: int,
     temperature: float,
+    model_ref: Optional[str] = None,
 ) -> Iterable[str]:
     from mlx_lm import stream_generate
 
-    prompt = build_prompt(messages)
+    entry = resolve_chat_model(model_ref)
+    model, tokenizer = _ensure_loaded(entry)
+    prompt = build_prompt(tokenizer, messages)
 
     for response in stream_generate(
         model,
@@ -160,7 +146,7 @@ def openai_chat_completion_response(
     completion_id: str,
     created: int,
     text: str,
-    model_id: str = MODEL_ID,
+    model_id: str,
 ) -> JsonDict:
     return {
         "id": completion_id,
@@ -191,7 +177,7 @@ def openai_stream_chunk(
     created: int,
     delta: JsonDict,
     finish_reason: str | None = None,
-    model_id: str = MODEL_ID,
+    model_id: str,
 ) -> JsonDict:
     return {
         "id": completion_id,
@@ -221,7 +207,8 @@ async def _openai_chat_completion_stream_unlocked(
     messages: List[ChatMessage],
     max_tokens: int,
     temperature: float,
-    model_id: str = MODEL_ID,
+    model_id: str,
+    model_ref: Optional[str] = None,
 ) -> AsyncIterator[str]:
     completion_id = new_chat_completion_id()
     created = int(time.time())
@@ -240,7 +227,7 @@ async def _openai_chat_completion_stream_unlocked(
 
     def produce_tokens() -> None:
         try:
-            for token in stream_text(messages, max_tokens, temperature):
+            for token in stream_text(messages, max_tokens, temperature, model_ref):
                 loop.call_soon_threadsafe(token_queue.put_nowait, token)
         finally:
             loop.call_soon_threadsafe(token_queue.put_nowait, None)
@@ -281,7 +268,8 @@ async def openai_chat_completion_stream(
     messages: List[ChatMessage],
     max_tokens: int,
     temperature: float,
-    model_id: str = MODEL_ID,
+    model_id: str,
+    model_ref: Optional[str] = None,
     semaphore: asyncio.Semaphore | None = None,
 ) -> AsyncIterator[str]:
     if semaphore is None:
@@ -290,6 +278,7 @@ async def openai_chat_completion_stream(
             max_tokens=max_tokens,
             temperature=temperature,
             model_id=model_id,
+            model_ref=model_ref,
         ):
             yield event
         return
@@ -300,6 +289,7 @@ async def openai_chat_completion_stream(
             max_tokens=max_tokens,
             temperature=temperature,
             model_id=model_id,
+            model_ref=model_ref,
         ):
             yield event
 
@@ -309,7 +299,8 @@ def openai_streaming_response(
     messages: List[ChatMessage],
     max_tokens: int,
     temperature: float,
-    model_id: str = MODEL_ID,
+    model_id: str,
+    model_ref: Optional[str] = None,
     semaphore: asyncio.Semaphore | None = None,
 ) -> StreamingResponse:
     return StreamingResponse(
@@ -318,6 +309,7 @@ def openai_streaming_response(
             max_tokens=max_tokens,
             temperature=temperature,
             model_id=model_id,
+            model_ref=model_ref,
             semaphore=semaphore,
         ),
         media_type="text/event-stream",
