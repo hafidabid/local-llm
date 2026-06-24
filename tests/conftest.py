@@ -83,7 +83,19 @@ def reset_manager(monkeypatch):
 
 
 @pytest.fixture
-def client(models_dir, offline, reset_manager, fake_mlx, monkeypatch):
+def temp_db(tmp_path, monkeypatch):
+    """Point the SQLite store at a throwaway tmp file with a fresh schema."""
+    from app import config, db
+
+    monkeypatch.setattr(config, "DB_PATH", tmp_path / "app.db")
+    db.reset_connection()
+    db.init_db()
+    yield
+    db.reset_connection()
+
+
+@pytest.fixture
+def client(models_dir, offline, reset_manager, fake_mlx, temp_db, monkeypatch):
     """A TestClient whose startup runs offline (no downloads, no real loads)
     and whose generation is stubbed so chat endpoints need no real model.
 
