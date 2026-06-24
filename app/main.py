@@ -4,6 +4,7 @@ from app.config import APP_NAME, MODELS
 from app.controllers import router
 from app.helpers import logger
 from app import model_manager
+from app import db
 
 
 app = FastAPI(title=APP_NAME)
@@ -12,6 +13,10 @@ app.include_router(router)
 
 @app.on_event("startup")
 def startup_event():
+    # Bootstrap the SQLite store (creates data/app.db + schema idempotently).
+    db.init_db()
+    logger.info("Database initialized at %s", db.config.DB_PATH)
+
     # Validate the declarative registry early — a malformed registry is a
     # programming error and should surface immediately.
     model_manager.validate_registry(MODELS)

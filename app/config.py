@@ -8,6 +8,11 @@ MODELS_DIR = BASE_DIR / "models"
 LOG_DIR = BASE_DIR / "logs"
 DATA_DIR = BASE_DIR / "data"
 
+import os
+
+# SQLite store (env-overridable for tests / alternate locations).
+DB_PATH = Path(os.environ.get("APP_DB_PATH", str(DATA_DIR / "app.db")))
+
 HOST = "127.0.0.1"
 PORT = 8000
 

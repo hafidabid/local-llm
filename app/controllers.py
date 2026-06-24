@@ -14,6 +14,7 @@ from app.config import (
     MODELS,
     TEMPERATURE,
 )
+from app import db
 from app import model_manager
 from app.model_manager import (
     DownloadError,
@@ -38,6 +39,10 @@ from app.helpers import (
 from app.models import (
     ChatMessage,
     ChatRequest,
+    ConversationCreate,
+    ConversationDetail,
+    ConversationRename,
+    ConversationSummary,
     ModelInfo,
     ModelListResponse,
     ModelSelectRequest,
@@ -155,8 +160,70 @@ def download_model_endpoint(model_id: str):
 
 
 # --------------------------------------------------------------------------
+# Conversations & settings
+# --------------------------------------------------------------------------
+
+@router.get("/api/conversations", response_model=list[ConversationSummary])
+def list_conversations():
+    return db.list_conversations()
+
+
+@router.post("/api/conversations", response_model=ConversationSummary)
+def create_conversation(req: ConversationCreate):
+    return db.create_conversation(title=req.title, model_id=req.model_id)
+
+
+@router.get("/api/conversations/{conversation_id}", response_model=ConversationDetail)
+def get_conversation(conversation_id: str):
+    convo = db.get_conversation(conversation_id)
+    if convo is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    return convo
+
+
+@router.patch("/api/conversations/{conversation_id}", response_model=ConversationDetail)
+def rename_conversation(conversation_id: str, req: ConversationRename):
+    convo = db.rename_conversation(conversation_id, req.title)
+    if convo is None:
+        raise HTTPException(status_code=404, detail="conversation not found")
+    return convo
+
+
+@router.delete("/api/conversations/{conversation_id}")
+def delete_conversation(conversation_id: str):
+    if not db.delete_conversation(conversation_id):
+        raise HTTPException(status_code=404, detail="conversation not found")
+    return {"deleted": conversation_id}
+
+
+@router.get("/api/settings")
+def get_settings():
+    return db.get_all_settings()
+
+
+@router.put("/api/settings")
+def put_settings(values: dict):
+    if not isinstance(values, dict):
+        raise HTTPException(status_code=422, detail="settings body must be an object")
+    return db.set_settings(values)
+
+
+# --------------------------------------------------------------------------
 # Chat (existing endpoints, now model-aware)
 # --------------------------------------------------------------------------
+
+def _persist_exchange(conversation_id, messages, assistant_text):
+    """Persist the last user message + assistant reply when a conversation is set.
+
+    No-op when conversation_id is falsey or the conversation does not exist.
+    """
+    if not conversation_id:
+        return
+    user_text = messages[-1].content if messages else ""
+    if db.add_message(conversation_id, "user", user_text) is None:
+        return  # unknown conversation -> persist nothing
+    db.add_message(conversation_id, "assistant", assistant_text)
+
 
 def _resolution_http_error(exc: ModelResolutionError) -> HTTPException:
     status = 404 if exc.kind == "not_found" else 409
@@ -181,6 +248,8 @@ async def chat(req: ChatRequest):
 
     latency = time.time() - start_time
 
+    _persist_exchange(req.conversation_id, req.messages, text)
+
     logger.info(
         "chat completed latency=%.2fs chars=%d temperature=%.2f",
         latency,
@@ -192,6 +261,7 @@ async def chat(req: ChatRequest):
         "text": text,
         "latency_seconds": latency,
         "model": active_model_id(),
+        "conversation_id": req.conversation_id,
     }
 
 
@@ -226,6 +296,8 @@ async def openai_chat_completions(req: OpenAIChatCompletionRequest):
 
     latency = time.time() - start_time
     created = int(time.time())
+
+    _persist_exchange(req.conversation_id, req.messages, text)
 
     logger.info(
         "openai chat completed latency=%.2fs chars=%d temperature=%.2f model=%s",

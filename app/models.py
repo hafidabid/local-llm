@@ -19,6 +19,7 @@ class ChatMessage(BaseModel):
 class ChatRequest(BaseModel):
     messages: List[ChatMessage]
     model: Optional[str] = None
+    conversation_id: Optional[str] = None
     max_tokens: int = Field(default=MAX_TOKENS, ge=1, le=MAX_ALLOWED_TOKENS)
     temperature: float = Field(
         default=TEMPERATURE,
@@ -30,6 +31,7 @@ class ChatRequest(BaseModel):
 class OpenAIChatCompletionRequest(BaseModel):
     model: Optional[str] = None
     messages: List[ChatMessage]
+    conversation_id: Optional[str] = None
     max_tokens: int = Field(default=MAX_TOKENS, ge=1, le=MAX_ALLOWED_TOKENS)
     max_completion_tokens: int | None = Field(
         default=None,
@@ -98,4 +100,38 @@ class ModelSelectRequest(BaseModel):
     model_id: str
 
 
+# ---- Conversations & settings -------------------------------------------
+
+class ConversationCreate(BaseModel):
+    title: Optional[str] = None
+    model_id: Optional[str] = None
+
+
+class ConversationRename(BaseModel):
+    title: str = Field(min_length=1)
+
+
+class MessageOut(BaseModel):
+    id: str
+    conversation_id: str
+    role: str
+    content: str
+    token_count: Optional[int] = None
+    created_at: str
+    metadata: Optional[Any] = None
+
+
+class ConversationSummary(BaseModel):
+    id: str
+    title: Optional[str] = None
+    model_id: Optional[str] = None
+    created_at: str
+    updated_at: str
+
+
+class ConversationDetail(ConversationSummary):
+    messages: List[MessageOut] = []
+
+
 JsonDict = dict[str, Any]
+
