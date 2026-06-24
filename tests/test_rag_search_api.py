@@ -105,6 +105,30 @@ def test_rag_chat_no_match_no_citations(client):
     assert r.json()["text"] == "stubbed reply"
 
 
+def test_ws_chat_rag_citations(client, monkeypatch):
+    from app import controllers
+
+    def fake_stream(messages, max_tokens, temperature, model_ref=None):
+        from app.helpers import resolve_chat_model
+        resolve_chat_model(model_ref)
+        yield "answer"
+
+    monkeypatch.setattr(controllers, "stream_text", fake_stream)
+    _upload(client, "kb.md", b"Project Zephyr launches in March.")
+
+    with client.websocket_connect("/ws/chat") as ws:
+        ws.send_json({
+            "messages": [{"role": "user", "content": "Zephyr launch"}],
+            "use_rag": True,
+        })
+        while True:
+            msg = ws.receive_json()
+            if msg["type"] == "done":
+                break
+        assert "usage" in msg
+        assert msg["citations"] and msg["citations"][0]["filename"] == "kb.md"
+
+
 def test_rag_disabled_no_citations(client):
     _upload(client, "kb.md", b"Project Zephyr launches in March.")
     r = client.post("/api/chat", json={

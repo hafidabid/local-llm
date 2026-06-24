@@ -474,9 +474,17 @@ async def websocket_chat(websocket: WebSocket):
 
             messages = [ChatMessage(**msg) for msg in payload.get("messages", [])]
             model_ref = payload.get("model")
+            conversation_id = payload.get("conversation_id")
 
             max_tokens = int(payload.get("max_tokens", MAX_TOKENS))
             temperature = float(payload.get("temperature", TEMPERATURE))
+
+            citations: list = []
+            gen_messages = messages
+            if payload.get("use_rag"):
+                gen_messages, citations = rag.augment_messages(
+                    messages, document_ids=payload.get("document_ids")
+                )
 
             if max_tokens < 1 or max_tokens > MAX_ALLOWED_TOKENS:
                 raise ValueError(
@@ -499,7 +507,7 @@ async def websocket_chat(websocket: WebSocket):
 
             try:
                 async with generation_semaphore:
-                    for token in stream_text(messages, max_tokens, temperature, model_ref):
+                    for token in stream_text(gen_messages, max_tokens, temperature, model_ref):
                         completion_parts.append(token)
                         await websocket.send_json({"type": "token", "text": token})
             except ModelResolutionError as exc:
@@ -507,17 +515,22 @@ async def websocket_chat(websocket: WebSocket):
                 continue
 
             latency = time.time() - start_time
+            completion_text = "".join(completion_parts)
             usage = telemetry.usage_for_text(
                 prompt_text="\n".join(m.content for m in messages),
-                completion_text="".join(completion_parts),
+                completion_text=completion_text,
                 generation_seconds=latency,
                 latency_seconds=latency,
             )
+
+            # persist the exchange when a conversation is attached
+            _persist_exchange(conversation_id, messages, completion_text)
 
             await websocket.send_json({
                 "type": "done",
                 "latency_seconds": latency,
                 "usage": usage,
+                "citations": citations,
             })
 
             logger.info(
