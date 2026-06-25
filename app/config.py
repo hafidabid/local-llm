@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 
@@ -8,7 +9,25 @@ MODELS_DIR = BASE_DIR / "models"
 LOG_DIR = BASE_DIR / "logs"
 DATA_DIR = BASE_DIR / "data"
 
-import os
+# Load .env from the repo root (e.g. HF_TOKEN). Real env vars take precedence.
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(BASE_DIR / ".env")
+except Exception:
+    pass
+
+# Hugging Face auth token, used to speed up / authorize model downloads.
+HF_TOKEN = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+
+# Enable hf_transfer (HF's recommended high-throughput downloader) when the
+# package is installed. Safe no-op otherwise.
+try:
+    import hf_transfer  # noqa: F401
+
+    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+except Exception:
+    pass
 
 # SQLite store (env-overridable for tests / alternate locations).
 DB_PATH = Path(os.environ.get("APP_DB_PATH", str(DATA_DIR / "app.db")))

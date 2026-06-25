@@ -174,8 +174,10 @@ class DownloadError(RuntimeError):
 def download_model(model: dict) -> None:
     """Download a model from Hugging Face into models/<slug>/.
 
-    Raises DownloadError on any failure (network, timeout, gated repo) so the
-    caller can decide whether to warn-and-skip (startup) or return 409 (API).
+    Uses HF_TOKEN (from the environment / .env) for authenticated, higher-rate
+    downloads and hf_transfer when enabled (see app/config). Raises
+    DownloadError on any failure (network, timeout, gated repo) so the caller
+    can decide whether to warn-and-skip (startup) or return 409 (API).
     """
     from huggingface_hub import snapshot_download
 
@@ -186,6 +188,7 @@ def download_model(model: dict) -> None:
             repo_id=model["repo_id"],
             local_dir=str(path),
             local_dir_use_symlinks=False,
+            token=config.HF_TOKEN,
         )
     except Exception as exc:  # network/HF errors are intentionally broad
         raise DownloadError(f"failed to download {model['repo_id']}: {exc}") from exc

@@ -46,6 +46,38 @@ def test_offline_skips_with_warning(models_dir, monkeypatch, caplog):
     assert "offline" in caplog.text.lower()
 
 
+def test_download_model_passes_hf_token(models_dir, monkeypatch):
+    import huggingface_hub
+    from app import config
+    from tests.conftest import write_fake_model
+
+    captured = {}
+
+    def fake_snap(**kwargs):
+        captured.update(kwargs)
+        write_fake_model(models_dir, "m")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snap)
+    monkeypatch.setattr(config, "HF_TOKEN", "hf_test_123")
+
+    mm.download_model({"id": "m", "repo_id": "org/m", "slug": "m", "role": "chat"})
+    assert captured["repo_id"] == "org/m"
+    assert captured["token"] == "hf_test_123"
+
+
+def test_download_model_token_none_when_unset(models_dir, monkeypatch):
+    import huggingface_hub
+    from app import config
+    from tests.conftest import write_fake_model
+
+    captured = {}
+    monkeypatch.setattr(huggingface_hub, "snapshot_download",
+                        lambda **kw: (captured.update(kw), write_fake_model(models_dir, "m")))
+    monkeypatch.setattr(config, "HF_TOKEN", None)
+    mm.download_model({"id": "m", "repo_id": "org/m", "slug": "m", "role": "chat"})
+    assert captured["token"] is None  # huggingface_hub falls back to its own auth
+
+
 def test_single_download_failure_does_not_abort_loop(models_dir, monkeypatch):
     monkeypatch.setattr(mm, "is_online", lambda *a, **k: True)
 
