@@ -10,6 +10,7 @@ import type {
   ConversationDetail,
   DocumentRecord,
   ModelInfo,
+  ModelListResponse,
   SearchRequestBody,
   SearchResponse,
   SystemMetrics,
@@ -18,7 +19,12 @@ import type {
 // --- Models ----------------------------------------------------------------
 
 export const modelsApi = {
-  list: () => http.get<ModelInfo[]>("/api/models"),
+  // GET /api/models returns { models, active_model_id, online } — unwrap to the
+  // array the UI works with (tolerate a bare array for forward-compat).
+  list: async (): Promise<ModelInfo[]> => {
+    const res = await http.get<ModelListResponse | ModelInfo[]>("/api/models");
+    return Array.isArray(res) ? res : res?.models ?? [];
+  },
   select: (model_id: string) =>
     http.post<ModelInfo>("/api/models/select", { model_id }),
   download: (id: string) =>

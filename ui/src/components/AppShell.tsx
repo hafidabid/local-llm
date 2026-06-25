@@ -9,6 +9,7 @@ import { Sidebar } from "./Sidebar";
 import { Inspector } from "./Inspector";
 import { ThemeToggle } from "./ThemeToggle";
 import { ConnectivityControl } from "./ConnectivityControl";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { ChatView } from "@/features/chat/ChatView";
 
 // Code-split the heavier secondary views out of the initial bundle.
@@ -123,9 +124,11 @@ export function AppShell() {
         </header>
 
         <main className="min-h-0 flex-1">
-          <Suspense fallback={<ViewFallback />}>
-            <ActiveView />
-          </Suspense>
+          <ErrorBoundary label={TITLES[view]}>
+            <Suspense fallback={<ViewFallback />}>
+              <ActiveView />
+            </Suspense>
+          </ErrorBoundary>
         </main>
       </div>
 
@@ -138,7 +141,9 @@ export function AppShell() {
           className="hidden shrink-0 overflow-hidden border-l border-border lg:block"
         >
           <div className="w-[340px]">
-            <Inspector />
+            <ErrorBoundary label="Inspector">
+              <Inspector />
+            </ErrorBoundary>
           </div>
         </motion.aside>
       )}
@@ -155,7 +160,9 @@ export function AppShell() {
       <Sheet open={mobileInspector} onOpenChange={setMobileInspector}>
         <SheetContent side="right" className="w-80 p-0">
           <SheetTitle className="sr-only">Inspector</SheetTitle>
-          <Inspector />
+          <ErrorBoundary label="Inspector">
+            <Inspector />
+          </ErrorBoundary>
         </SheetContent>
       </Sheet>
     </div>

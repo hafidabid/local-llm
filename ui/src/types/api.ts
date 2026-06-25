@@ -83,6 +83,15 @@ export interface ModelInfo {
   context_length?: number;
   is_active?: boolean;
   role?: "chat" | "embedding";
+  slug?: string;
+  default?: boolean;
+}
+
+/** GET /api/models returns this envelope, not a bare array. */
+export interface ModelListResponse {
+  models: ModelInfo[];
+  active_model_id?: string | null;
+  online?: boolean;
 }
 
 // ---------------------------------------------------------------------------
