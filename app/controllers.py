@@ -140,6 +140,8 @@ def select_model(req: ModelSelectRequest):
 
     try:
         get_manager().set_active(entry)
+    except model_manager.ModelTooLargeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     except Exception as exc:
         logger.exception("Failed to activate model %s", entry["id"])
         raise HTTPException(status_code=500, detail=f"failed to load model: {exc}")

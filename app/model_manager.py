@@ -14,6 +14,7 @@ from typing import Optional
 from app import config
 from app.config import (
     MAX_LOADED_MODELS,
+    MAX_MODEL_MEMORY_GB,
     MODEL_REQUIRED_FILES,
     MODEL_WEIGHT_PATTERNS,
     MODELS,
@@ -35,6 +36,34 @@ VALID_ROLES = {"chat", "embedding"}
 
 class RegistryError(ValueError):
     """Raised when the model registry is structurally invalid."""
+
+
+class ModelTooLargeError(RuntimeError):
+    """Raised before loading a model that exceeds the configured memory budget."""
+
+
+def expected_memory_gb(model: dict) -> Optional[float]:
+    value = model.get("expected_memory_gb")
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def ensure_model_within_memory_budget(
+    model: dict,
+    max_memory_gb: float = MAX_MODEL_MEMORY_GB,
+) -> None:
+    expected = expected_memory_gb(model)
+    if expected is None:
+        return
+    if expected > max_memory_gb:
+        raise ModelTooLargeError(
+            f"model {model['id']} requires about {expected:g} GB, "
+            f"which exceeds the configured {max_memory_gb:g} GB limit"
+        )
 
 
 def validate_registry(models: list[dict] = MODELS) -> None:
@@ -274,8 +303,6 @@ class ModelManager:
 
     def load(self, model: dict) -> tuple:
         """Load (or return cached) (model, tokenizer) for a registry entry."""
-        from mlx_lm import load
-
         model_id = model["id"]
         with self._lock:
             if model_id in self._loaded:
@@ -284,7 +311,10 @@ class ModelManager:
                 self._loaded[model_id] = value
                 return value
 
+            ensure_model_within_memory_budget(model)
             self._evict_if_needed()
+            from mlx_lm import load
+
             value = load(str(model_dir(model)))
             self._loaded[model_id] = value
             return value

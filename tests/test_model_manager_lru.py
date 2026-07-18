@@ -48,3 +48,18 @@ def test_set_active_marks_active(fake_mlx, models_dir):
     mgr.set_active(_entry(1))
     assert mgr.active_id == "m1"
     assert mgr.get_active() is not None
+
+
+def test_over_budget_model_rejected_before_load(fake_mlx, models_dir):
+    mgr = mm.ModelManager(max_loaded=2)
+    entry = _entry(1)
+    entry["expected_memory_gb"] = 41
+
+    try:
+        mgr.load(entry)
+    except mm.ModelTooLargeError as exc:
+        assert "exceeds the configured 40 GB limit" in str(exc)
+    else:
+        raise AssertionError("expected over-budget model to be rejected")
+
+    assert fake_mlx["load"] == []

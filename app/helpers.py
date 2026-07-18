@@ -66,6 +66,11 @@ def resolve_chat_model(model_ref: Optional[str]) -> dict:
             kind="conflict",
         )
 
+    try:
+        model_manager.ensure_model_within_memory_budget(entry)
+    except model_manager.ModelTooLargeError as exc:
+        raise ModelResolutionError(str(exc), kind="conflict") from exc
+
     if not is_downloaded(entry) and not manager.is_loaded(entry["id"]):
         raise ModelResolutionError(
             f"model {entry['id']} is not downloaded", kind="conflict"

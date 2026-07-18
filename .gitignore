@@ -2,7 +2,7 @@
 .DS_Store
 .idea/
 *.swp
-
+.env
 # ---- Python ----
 .venv/
 __pycache__/

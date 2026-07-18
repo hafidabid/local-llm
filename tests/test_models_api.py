@@ -64,6 +64,13 @@ def test_select_downloaded_model_succeeds(client, models_dir):
     assert r.json()["is_active"] is True
 
 
+def test_select_over_budget_model_409(client, models_dir):
+    write_fake_model(models_dir, "gemma-4-26b-a4b-it")
+    r = client.post("/api/models/select", json={"model_id": "gemma-4-26b-a4b-it"})
+    assert r.status_code == 409
+    assert "exceeds the configured 40 GB limit" in r.json()["detail"]
+
+
 def test_download_unknown_404(client):
     r = client.post("/api/models/nope/download")
     assert r.status_code == 404
